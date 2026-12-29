@@ -50,6 +50,23 @@ def _save_positions(positions: list[dict]):
     _store_save(positions, POSITIONS_PATH)
 
 
+def _cboe_stamp() -> dict:
+    """CBOE volatility regime at the moment of the trade, for the record.
+
+    Returns {} when the tracker is off or has no reading — the stamp is
+    context for later analysis, never a reason to hold up a trade.
+    """
+    try:
+        from lib.cboe_tracker import get_snapshot, load_config, snapshot_stamp
+        cfg = load_config()
+        if not cfg["enabled"]:
+            return {}
+        snap = get_snapshot(cfg)
+        return snapshot_stamp(snap) if snap.regime != "UNKNOWN" else {}
+    except Exception:
+        return {}
+
+
 def scan_for_csps(
     client: AlpacaClient,
     daily_data: dict[str, "pd.DataFrame"],
@@ -231,6 +248,9 @@ def execute_csp(
         f"Annualized return {candidate.annualized_return:.1%}. "
         f"Pattern: {candidate.candlestick_pattern or 'none'}."
     )
+    cboe = _cboe_stamp()
+    if cboe:
+        reasoning += f" CBOE regime {cboe['regime']} (VIX {cboe['vix']})."
 
     # Agent consensus — strategy proposes, risk + compliance review.
     # Pass `broker_positions` so risk_agent can run the global
@@ -322,7 +342,7 @@ def execute_csp(
     # Track position — store decision_drawer_id so the outcome can be
     # resolved against this specific decision at close time.
     positions = _load_positions()
-    positions.append({
+    new_position = {
         "ticker": ticker,
         "type": "csp",
         "status": "open",
@@ -333,7 +353,10 @@ def execute_csp(
         "opened_at": datetime.now(timezone.utc).isoformat(),
         "composite_score": candidate.composite_score,
         "decision_drawer_id": decision_drawer_id,
-    })
+    }
+    if cboe:
+        new_position["cboe"] = cboe
+    positions.append(new_position)
     _save_positions(positions)
 
     return response
@@ -369,6 +392,22 @@ def run_csp_scan_and_execute(
             ],
         }, result="failed")
         diary_write("strategy_agent", f"CSP_SCAN_HALT|illegal_wheel_state|{str(e)[:120]}")
+        return []
+
+    # Market-volatility gate (lib/cboe_tracker). A short put is short
+    # volatility: opening one while the VIX curve is inverted, or the
+    # market is in outright panic, is how a wheel gets assigned at the
+    # worst prices. This pauses NEW puts only — open positions keep being
+    # managed. The gate allows on any error or missing data, and never
+    # blocks in shadow mode.
+    from lib.cboe_tracker import csp_entry_gate
+    gate = csp_entry_gate()
+    if not gate.allow:
+        log_event("csp_engine", "cboe_gate_halt", {
+            "regime": gate.regime, "reason": gate.reason[:200],
+        }, result="blocked")
+        diary_write("strategy_agent",
+                    f"CSP_SCAN_HALT|cboe_{gate.regime.lower()}|{gate.reason[:100]}")
         return []
 
     candidates = scan_for_csps(client, daily_data, weekly_data, options_chains, iv_data)

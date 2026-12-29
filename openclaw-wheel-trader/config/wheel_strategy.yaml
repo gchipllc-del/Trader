@@ -375,6 +375,44 @@ options_signals:
   enabled: true
   enable_iv_hv: true
   enable_unusual_volume: false
+# 2026-12-29: CBOE volatility tracker (lib/cboe_tracker). Reads CBOE's
+# daily VIX / VIX9D / VIX3M / VVIX / SKEW files and sorts the market into
+# CALM / NORMAL / ELEVATED / STRESSED / PANIC. Shown at the top of every
+# scan and on the dashboard; `python main.py cboe` prints it on demand.
+#
+# What it changes in trading: NEW cash-secured puts are paused while the
+# regime is in csp_block_regimes. Nothing else — stock entries, open
+# positions, covered calls and exits are untouched.
+#
+#   mode: enforce  → pause new puts in the blocked regimes
+#   mode: shadow   → never pause; only log what would have been paused
+#
+# The tracker fails open: if CBOE is unreachable or the data is older
+# than max_data_age_days the regime is UNKNOWN and nothing is paused.
+# Evidence behind the thresholds: `python main.py cboe --study` (25 years
+# of S&P put sales by regime) and `python main.py cboe --trades` (this
+# bot's own closed trades by regime). See docs/cboe_tracker.md.
+cboe_tracker:
+  enabled: true
+  mode: enforce
+  cache_ttl_minutes: 60
+  max_data_age_days: 5
+  # VIX level bands
+  calm_vix: 13
+  elevated_vix: 20
+  panic_vix: 35
+  # VIX / VIX3M. At or above backwardation_ratio the curve is inverted and
+  # the regime is STRESSED; at or above panic_ratio it is PANIC.
+  backwardation_ratio: 1.0
+  panic_ratio: 1.1
+  # Fallback only: STRESSED level used when there is no VIX3M reading.
+  stressed_vix: 28
+  csp_block_regimes:
+    - STRESSED
+    - PANIC
+  # Telegram message when the regime changes (uses the existing alert
+  # channel; silent if Telegram is not configured).
+  alert_on_regime_change: true
 llm:
   enabled: true
   provider: deepseek
