@@ -38,13 +38,33 @@ def _isolated_dirs(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_live_writes(_isolated_dirs, monkeypatch):
+def _isolate_live_writes(_isolated_dirs, monkeypatch, tmp_path_factory):
     """
     Auto-applied: redirect every test's positions.json + audit_log.jsonl
     writes to the per-session tmp dirs. Prevents the 2026-05-01 leak.
     """
     data_dir = _isolated_dirs["data"]
     logs_dir = _isolated_dirs["logs"]
+
+    # CBOE tracker: keep every test off the network and out of the live
+    # data/cboe_cache. The cache dir is per-TEST (not per-session) so a
+    # regime written by one test can never gate a CSP in another. With no
+    # data the tracker reads UNKNOWN, which never blocks — engine tests
+    # behave exactly as before unless they opt in.
+    try:
+        from lib import cboe_tracker
+
+        def _no_network(url):
+            raise OSError("network disabled in tests")
+
+        cboe_dir = tmp_path_factory.mktemp("cboe_cache")
+        monkeypatch.setattr(cboe_tracker, "CACHE_DIR", cboe_dir, raising=False)
+        monkeypatch.setattr(cboe_tracker, "STATE_PATH",
+                            cboe_dir / "tracker_state.json", raising=False)
+        monkeypatch.setattr(cboe_tracker, "_http_get", _no_network, raising=False)
+        cboe_tracker.reset_memo()
+    except ImportError:
+        pass
 
     # Positions store
     try:

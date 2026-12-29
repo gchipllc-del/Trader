@@ -13,6 +13,7 @@ The single entry point for the trading bot. Supports modes:
   - news      : Check news sentiment for a ticker
   - calibrate : Print stock prediction accuracy report
   - pred-scan : Scan prediction markets for opportunities (Manifold paper)
+  - cboe      : CBOE volatility regime (VIX curve) — pauses new put sales in stress
 
 Usage:
   python main.py scan
@@ -21,6 +22,9 @@ Usage:
   python main.py news --ticker SOFI
   python main.py calibrate
   python main.py pred-scan
+  python main.py cboe             # current reading
+  python main.py cboe --study     # put selling by regime since VIX3M data begins
+  python main.py cboe --trades    # this bot's closed trades by regime
 """
 
 import argparse
@@ -596,6 +600,27 @@ def cmd_scan():
             log_event("main", "earnings_refresh_failed",
                       {"error": str(e)[:200]}, result="degraded")
 
+        # CBOE volatility regime (lib/cboe_tracker): market-wide context,
+        # printed up front. The CSP engine enforces the pause itself; the
+        # flag here only lets this scan say why no put was sold. Fails
+        # open — any problem is logged and the scan carries on.
+        cboe_paused, cboe_regime = False, "UNKNOWN"
+        try:
+            from lib.cboe_tracker import (
+                load_config as _cboe_config, get_snapshot as _cboe_snapshot,
+                render_snapshot as _cboe_render,
+            )
+            _cboe_cfg = _cboe_config()
+            if _cboe_cfg["enabled"]:
+                _cboe_snap = _cboe_snapshot(_cboe_cfg)
+                print("\n" + _cboe_render(_cboe_snap, _cboe_cfg))
+                cboe_regime = _cboe_snap.regime
+                cboe_paused = (_cboe_cfg["mode"] == "enforce"
+                               and not _cboe_snap.csp_allowed)
+        except Exception as e:
+            log_event("main", "cboe_tracker_failed",
+                      {"error": str(e)[:200]}, result="degraded")
+
         # Fetch market data for phase-appropriate tickers
         print(f"\n  Fetching data for {len(tickers)} tickers: {', '.join(tickers)}")
         data = fetch_all_data(client, tickers=tickers)
@@ -638,6 +663,9 @@ def cmd_scan():
             if csp_results:
                 for r in csp_results:
                     print(f"  ✅ CSP executed: {r.get('symbol')} — {r.get('status')}")
+            elif cboe_paused:
+                print(f"  ⛔ New put sales paused — CBOE regime {cboe_regime} "
+                      f"(see tracker above)")
             else:
                 print("  No CSP trades (no candidates or scores below 7)")
 
@@ -1447,6 +1475,54 @@ def cmd_congress(ticker: str = "SPY"):
         print(f"\n  ❌ Congress flow check failed: {e}")
         import traceback
         traceback.print_exc()
+
+
+def cmd_cboe(refresh: bool = False, study: bool = False, trades: bool = False,
+             as_json: bool = False):
+    """CBOE volatility regime: the current reading, or the evidence behind it.
+
+    --study   sells an S&P 500 put every day since VIX3M data begins and
+              groups the results by regime (what the pause gives up/avoids)
+    --trades  groups this bot's closed trades by the regime they were opened in
+    --refresh re-download CBOE's files instead of using the cached copies
+    --json    machine-readable snapshot
+    """
+    from lib.cboe_tracker import get_snapshot, load_config, render_snapshot
+
+    cfg = load_config()
+    if study or trades:
+        from lib import cboe_study
+        if study:
+            print(cboe_study.render_put_study(
+                cboe_study.run_put_study(cfg, refresh=refresh)))
+        if trades:
+            print(cboe_study.render_trades_by_regime(
+                cboe_study.trades_by_regime(cfg, refresh=refresh)))
+        return
+
+    snap = get_snapshot(cfg, force_refresh=refresh)
+    if as_json:
+        print(json.dumps(snap.to_dict(), indent=2))
+        return
+
+    print(f"\n  {'=' * 60}")
+    print(f"  📈 CBOE VOLATILITY TRACKER")
+    print(f"  {'=' * 60}\n")
+    print(render_snapshot(snap, cfg))
+    print()
+    blocked = ", ".join(cfg["csp_block_regimes"]) or "none"
+    if not cfg["enabled"]:
+        print("  Tracker is OFF (cboe_tracker.enabled: false) — scans ignore it.")
+    elif cfg["mode"] == "enforce":
+        print(f"  Mode: enforce — new put sales pause in: {blocked}")
+    else:
+        print(f"  Mode: shadow — nothing is paused (would pause in: {blocked})")
+    print(f"  Bands: CALM below VIX {cfg['calm_vix']:g} · ELEVATED from {cfg['elevated_vix']:g} · "
+          f"PANIC from {cfg['panic_vix']:g}")
+    print(f"         STRESSED when VIX/VIX3M ≥ {cfg['backwardation_ratio']:g} · "
+          f"PANIC when ≥ {cfg['panic_ratio']:g}")
+    print(f"  Evidence: python main.py cboe --study   |   python main.py cboe --trades")
+    print()
 
 
 def cmd_greeks():
@@ -2462,7 +2538,8 @@ def main():
                                  "hermes-ledger", "hermes-mode",
                                  "cornelius", "goal-score",
                                  "turtle", "turtle-scan", "turtle-backtest",
-                                 "pead", "pead-scan", "paper-live-drift"],
+                                 "pead", "pead-scan", "paper-live-drift",
+                                 "cboe"],
                         help="Command to run")
     parser.add_argument("--signal", default="all",
                         help="build-cache: which signal to fill (kronos|news|llm|pead|all)")
@@ -2517,6 +2594,14 @@ def main():
                         help="longterm-pick: explicit comma-separated ticker list. "
                              "Overrides --themes. Use for targeted re-runs (e.g., "
                              "validating a short list with Kronos enabled).")
+    parser.add_argument("--study", action="store_true",
+                        help="cboe: S&P 500 put selling by regime since VIX3M data begins")
+    parser.add_argument("--trades", action="store_true",
+                        help="cboe: this bot's closed trades grouped by regime at entry")
+    parser.add_argument("--refresh", action="store_true",
+                        help="cboe: re-download CBOE's files instead of using cached copies")
+    parser.add_argument("--json", action="store_true",
+                        help="cboe: print the current snapshot as JSON")
 
     args = parser.parse_args()
 
@@ -2604,6 +2689,9 @@ def main():
         cmd_insiders(args.ticker)
     elif args.command == "congress":
         cmd_congress(args.ticker)
+    elif args.command == "cboe":
+        cmd_cboe(refresh=args.refresh, study=args.study, trades=args.trades,
+                 as_json=args.json)
     elif args.command == "greeks":
         cmd_greeks()
     elif args.command == "baseline":
